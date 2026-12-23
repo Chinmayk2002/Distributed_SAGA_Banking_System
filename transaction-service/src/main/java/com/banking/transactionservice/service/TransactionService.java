@@ -6,14 +6,19 @@ import com.banking.transactionservice.dto.TransferRequest;
 import com.banking.transactionservice.entity.Transaction;
 import com.banking.transactionservice.entity.TransactionStatus;
 import com.banking.transactionservice.entity.TransactionType;
+import com.banking.transactionservice.event.TransactionCompletedEvent;
 import com.banking.transactionservice.event.TransactionInitiatedEvent;
 import com.banking.transactionservice.repository.TransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -26,6 +31,8 @@ public class TransactionService {
 
     private final AccountServiceClient accountServiceClient;
 
+    private final RedisTemplate<String,String> redisTemplate;
+
     private final KafkaTemplate<String,Object> kafkaTemplate;
 
     private static final String TRANSACTION_INITIATED_TOPIC = "transaction.initiated";
@@ -33,6 +40,8 @@ public class TransactionService {
     private static final String TRANSACTION_COMPLETED_TOPIC = "transaction.completed";
 
     private static final String TRANSACTION_REFUNDED_TOPIC = "transaction.refunded";
+
+    private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
     // saga step 1 initiate transfer - deduct from sender via feign(account service client) - save transaction as processing - publish event to kafka for fraud check
     public TransactionResponse transfer(TransferRequest transferRequest){
@@ -99,5 +108,121 @@ public class TransactionService {
         response.setCompletedAt(transaction.getCompletedAt());
         return response;
     }
+
+    public TransactionResponse verifyOTP(String transactionId,String otp){
+        log.info("OTP verification for the transaction {}", transactionId);
+
+        Transaction transaction = transactionRepository.findById(transactionId)
+                .orElseThrow(()-> new RuntimeException("Transaction not found " + transactionId));
+
+        String otpKey =  "verification:otp"+transactionId;
+        String storedOTP = redisTemplate.opsForValue().get(otpKey);
+
+        if(storedOTP==null){
+            // otp expired
+            log.warn("otp expired for transaction {} ", transactionId);
+            compensateTransaction(transaction,"OTP expired - transaction cancelled and ammount refunded");
+
+            return mapToResponse(transaction);
+        }
+
+        if(!storedOTP.equals(otp)){
+            // block account and refund
+            log.warn("wrong top blocking account and refunding transaction {}", transactionId);
+            redisTemplate.delete(otpKey);
+            blockAccountAndCompensate(transaction,"Wrong OTP entered - transaction cancelled and account blocked for security");
+
+            return mapToResponse(transaction);
+        }
+
+        // otp correct - complete transaction
+
+        log.info("OTP verified, completing transaction {}", transactionId);
+        redisTemplate.delete(otpKey);
+        completeTransaction(transaction);
+        return  mapToResponse(transaction);
+    }
+
+    private void compensateTransaction(Transaction transaction, String reason){
+        log.warn("SAGA COMPENSATION - refunding {} ammount {}", transaction.getSenderAccountNumber(), transaction.getAmmount());
+
+        // credit money back synchronously to sender synchronously via feing client
+        accountServiceClient.creditBalance(transaction.getSenderAccountNumber(),transaction.getAmmount());
+
+        transaction.setStatus(TransactionStatus.FLAGGED);
+        transaction.setFailureReason(reason+" - SAGA compensation executed ammount refunded at "+ LocalDateTime.now());
+
+        transactionRepository.save(transaction);
+
+        // publish refund event - notification service will alert user
+
+        Map<String,Object> refundEvent = new HashMap<>();
+        refundEvent.put("transactionId", transaction.getId());
+        refundEvent.put("accountNumber", transaction.getSenderAccountNumber());
+        refundEvent.put("ammount", transaction.getAmmount());
+        refundEvent.put("reason", reason);
+        refundEvent.put("status", transaction.getStatus().name());
+
+        kafkaTemplate.send(TRANSACTION_REFUNDED_TOPIC, transaction.getId(), refundEvent);
+
+        log.info("SAGA compensation completed - refund event published for transaction {}", transaction.getId());
+    }
+
+    private void blockAccountAndCompensate(Transaction transaction, String reason){
+        log.warn("SAGA COMPENSATION + FRAUD BLOCK - transaction {} account {}",
+                transaction.getId(), transaction.getSenderAccountNumber());
+
+        // refund first while the account is still ACTIVE (creditBalance rejects non-ACTIVE accounts)
+        compensateTransaction(transaction, reason);
+
+        // publish fraud.detected event - account-service will block the flagged account
+        Map<String,Object> fraudEvent = new HashMap<>();
+        fraudEvent.put("transactionId", transaction.getId());
+        fraudEvent.put("accountNumber", transaction.getSenderAccountNumber());
+        fraudEvent.put("ammount", transaction.getAmmount());
+        fraudEvent.put("reason", reason);
+        fraudEvent.put("status", transaction.getStatus().name());
+
+        kafkaTemplate.send(FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent);
+
+        log.info("Fraud detected event published to block account {} for transaction {}",
+                transaction.getSenderAccountNumber(), transaction.getId());
+    }
+
+    private void completeTransaction(Transaction transaction){
+        log.info("SAGA COMPLETE - transaction {} sender {} -> receiver {} ammount {}",
+                transaction.getId(), transaction.getSenderAccountNumber(),
+                transaction.getReciverAccountNumber(), transaction.getAmmount());
+
+        transaction.setStatus(TransactionStatus.COMPLETED);
+        transaction.setCompletedAt(LocalDateTime.now());
+        transactionRepository.save(transaction);
+
+        // publish transaction.completed event - account-service will credit receiver
+        TransactionCompletedEvent transactionCompletedEvent = new TransactionCompletedEvent(
+                transaction.getId(),
+                transaction.getSenderAccountNumber(),
+                transaction.getReciverAccountNumber(),
+                transaction.getAmmount(),
+                transaction.getDescription());
+
+        kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, transaction.getId(), transactionCompletedEvent);
+
+        log.info("SAGA completed - transaction.completed event published for transaction {}", transaction.getId());
+    }
+
+    public void processCleanResult(String transactionId){
+
+        Transaction transaction = transactionRepository.findById(transactionId).orElseThrow(()-> new RuntimeException("Transaction not found "+ transactionId));
+
+        if(transaction.getStatus()!= TransactionStatus.PROCESSING){
+            log.warn("Transaction {} not processing - skipping", transactionId);
+            return;
+        }
+
+        completeTransaction(transaction);
+    }
+
+
 
 }
