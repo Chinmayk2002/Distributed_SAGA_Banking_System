@@ -365,6 +365,87 @@ Requests from the frontend go through a same-origin Next.js rewrite proxy (`/api
 
 ---
 
+## AWS Deployment & CI/CD (Docker + ECR + EC2 + GitHub Actions)
+
+Each microservice is containerized with a lightweight, non-root `eclipse-temurin:21-jre-alpine` `Dockerfile` tuned for container memory limits (`-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0`), configured to communicate over Docker DNS (`mysql:3306`, `redis:6379`, `kafka:29092`, `http://account-service:8081`) with full env-var override support.
+
+```mermaid
+flowchart LR
+    Dev["git push origin main"]
+    GHA["GitHub Actions<br/>(Maven JAR + Docker Build)"]
+    ECR["Amazon ECR (us-east-1)<br/>Private Image Registry"]
+    EC2["AWS EC2 (Ubuntu)<br/>Docker Compose + banking-net"]
+    Vercel["Vercel<br/>Next.js Frontend"]
+
+    Dev --> GHA -->|"Push :latest & :sha"| ECR
+    EC2 -->|"IAM Role -> docker compose pull"| ECR
+    Vercel -->|"Rewrite /api/gateway/*"| EC2
+```
+
+### Container Images & Amazon ECR Repositories
+
+All 6 repositories are hosted privately in **`us-east-1`** with **`scanOnPush=true`** enabled:
+
+| Service | ECR Repository | Exposed Port |
+| --- | --- | --- |
+| `api-gateway` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/api-gateway` | `8080` *(public)* |
+| `account-service` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/account-service` | `8081` *(internal)* |
+| `transaction-service` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/transaction-service` | `8082` *(internal)* |
+| `fraud-detection-service` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/fraud-detection-service` | `8083` *(internal)* |
+| `payment-service` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/payment-service` | `8084` *(internal)* |
+| `notification-service` | `<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/banking-system/notification-service` | `8085` *(internal)* |
+
+### Deploying on AWS EC2
+
+1. **Provision EC2**: Launch Ubuntu 22.04/24.04 LTS (`x86_64`, `t3.large` recommended or `t3.medium` with 2–4 GB swap, 25–30 GB gp3 EBS).
+2. **Attach IAM Role**: Assign a role with `AmazonEC2ContainerRegistryReadOnly` to the EC2 instance (no static AWS keys on the server).
+3. **Security Group**: Allow inbound **SSH (`22`)** from your IP and **TCP (`8080`)** *(or `80`/`443` behind Nginx/Caddy)* for `api-gateway`. All database, cache, broker, and internal service ports remain bound to `127.0.0.1` in `docker-compose.yml`.
+4. **Create `.env` on EC2** *(never committed to Git or baked into images)*:
+   ```env
+   MYSQL_ROOT_PASSWORD=<strong-password>
+   REDIS_PASSWORD=<strong-password>
+   RAZORPAY_MOCK_ENABLED=true
+   RAZORPAY_WEBHOOK_SECRET=<optional-secret>
+   ```
+   ```bash
+   chmod 600 .env
+   ```
+5. **Pull from ECR & Launch**:
+   ```bash
+   aws ecr get-login-password --region us-east-1 | \
+     docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com
+   docker compose pull
+   docker compose up -d
+   docker compose ps
+   ```
+
+### Runtime `.env` Secret Flow
+
+```text
+Local .env (git-ignored) / GitHub Secrets ──▶ EC2 ~/banking-system/.env (chmod 600)
+  ──▶ docker-compose.yml (${VAR}) ──▶ Container OS Env ──▶ Spring Boot application.yaml (${VAR:default})
+```
+
+- Changing `.env` values does **not** require rebuilding or pushing Docker images — run `docker compose up -d` so Compose recreates only the affected containers with the new values.
+- Only changes to Java code, `pom.xml`, `application.yaml`, or `Dockerfile` require rebuilding and pushing to ECR.
+
+### GitHub Actions CI/CD Pipeline
+
+To automate build-and-deploy on every push to `main`, configure a workflow (`.github/workflows/deploy-backend.yml`) with two jobs:
+
+1. **`build-and-push` (matrix across all 6 services)**:
+   - Checks out code and sets up **Java 21 (Temurin)** with Maven caching.
+   - Runs `./mvnw -B clean package -DskipTests` in `backend/<service>`.
+   - Authenticates to AWS and Amazon ECR.
+   - Builds and pushes both `:latest` and `:<commit-sha>` tags for traceability and fast rollbacks.
+2. **`deploy` (after builds succeed)**:
+   - Copies the latest `docker-compose.yml` to EC2 via SCP.
+   - SSHes into EC2, logs into ECR, writes `.env` from GitHub Secrets (`chmod 600`), runs `docker compose pull && docker compose up -d --remove-orphans`, and prunes dangling images.
+
+**Required GitHub Actions Secrets:** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `ECR_REGISTRY`, `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, plus runtime app secrets (`MYSQL_ROOT_PASSWORD`, `REDIS_PASSWORD`, `RAZORPAY_*`).
+
+---
+
 ## Verified End-to-End Test Scenarios
 
 All flows were verified end-to-end both via API and **directly from the browser using Playwright** (**14/14 checks passed, 0 console/page errors**) against Dockerized MySQL 8.4, Redis, Zookeeper, and Kafka:
@@ -386,15 +467,15 @@ All flows were verified end-to-end both via API and **directly from the browser 
 ```text
 Banking_System/
 ├── backend/
-│   ├── api-gateway/               # Spring Cloud Gateway WebFlux + Redis Rate Limiter (8080)
-│   ├── account-service/           # Account management + Kafka balance/block consumer (8081)
-│   ├── transaction-service/       # SAGA orchestrator + Redis OTP verification (8082)
-│   ├── fraud-detection-service/   # Real-time Redis fraud checks (8083)
-│   ├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks (8084)
-│   └── notification-service/      # Event-driven notification consumer (8085)
+│   ├── api-gateway/               # Spring Cloud Gateway WebFlux + Redis Rate Limiter (8080) + Dockerfile
+│   ├── account-service/           # Account management + Kafka balance/block consumer (8081) + Dockerfile
+│   ├── transaction-service/       # SAGA orchestrator + Redis OTP verification (8082) + Dockerfile
+│   ├── fraud-detection-service/   # Real-time Redis fraud checks (8083) + Dockerfile
+│   ├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks (8084) + Dockerfile
+│   └── notification-service/      # Event-driven notification consumer (8085) + Dockerfile
 ├── frontend/                      # Next.js 16 + TypeScript + Tailwind v4 UI (3000)
 ├── docs/screenshots/              # Portfolio UI screenshots
-├── docker-compose.yml             # MySQL 8.4, Redis, Zookeeper, Kafka
+├── docker-compose.yml             # Full stack (MySQL 8.4, Redis, Zookeeper, Kafka + 6 ECR services)
 └── .gitignore
 ```
 
@@ -404,6 +485,7 @@ Banking_System/
 
 - **Authentication & Authorization**: JWT / OAuth2 Resource Server at the API Gateway with role-based access control.
 - **Transactional Outbox Pattern & Kafka DLQ**: Guarantee DB + Kafka atomicity and dead-letter queues for poison messages.
-- **Service Discovery & Containerization**: Dockerfiles per service + Eureka or Kubernetes manifests.
+- **Service Discovery & Orchestration**: Eureka or Kubernetes (EKS) manifests with horizontal pod autoscaling.
+- **Keyless CI/CD Auth**: Upgrade GitHub Actions from IAM access keys to **GitHub OIDC → AWS IAM Role** and path-filtered per-service rebuilds.
 - **Observability**: Distributed tracing (OpenTelemetry + Zipkin/Grafana Tempo) and Prometheus metrics dashboards.
 - **Live Email/SMS Delivery**: Wire `JavaMailSender` (SMTP) into `NotificationService.sendAlert` and look up account holder emails via OpenFeign.
