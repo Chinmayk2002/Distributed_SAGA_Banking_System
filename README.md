@@ -11,6 +11,27 @@ Designed to demonstrate production-grade distributed systems patterns including 
 ![Redis](https://img.shields.io/badge/Redis-7+-red)
 ![MySQL](https://img.shields.io/badge/MySQL-8.4-00758F)
 ![Docker](https://img.shields.io/badge/Docker%20Compose-Enabled-2496ED)
+![Next.js](https://img.shields.io/badge/Next.js-16-000000)
+
+---
+
+## Frontend Preview — Meridian Banking Console
+
+A modern **Next.js (App Router, TypeScript, Tailwind CSS v4)** dashboard wired to every backend endpoint through the API Gateway (`http://localhost:8080`).
+
+### Overview & Live SAGA Pipeline
+![Meridian Overview Dashboard](docs/screenshots/01-overview.png)
+
+| Accounts Management | Transfers & Fraud Detection |
+| --- | --- |
+| ![Accounts View](docs/screenshots/02-accounts.png) | ![Transfers SAGA View](docs/screenshots/03-transfers-saga-otp.png) |
+
+| OTP Verification Modal | Razorpay Payments & Webhooks |
+| --- | --- |
+| ![OTP Modal](docs/screenshots/04-otp-modal.png) | ![Payments View](docs/screenshots/05-payments.png) |
+
+### Ledger History & Filtering
+![Ledger History View](docs/screenshots/06-history.png)
 
 ---
 
@@ -214,7 +235,7 @@ Redis powers **edge rate limiting**, **ephemeral OTP storage**, and **real-time 
 
 ### Configurable Fraud Detection Rules
 
-Configured in `fraud-detection-service/src/main/resources/application.yaml`:
+Configured in `backend/fraud-detection-service/src/main/resources/application.yaml`:
 
 ```yaml
 fraud:
@@ -313,8 +334,8 @@ docker compose ps
 | `banking-zookeeper` | `confluentinc/cp-zookeeper:7.9.11` | `2181` |
 | `banking-kafka` | `confluentinc/cp-kafka:7.9.11` | `9092` |
 
-### 3. Set Environment Variables & Run Services
-In each service directory (`account-service`, `transaction-service`, `fraud-detection-service`, `payment-service`, `notification-service`, `api-gateway`), run:
+### 3. Set Environment Variables & Run Backend Services
+In each service directory under `backend/` (`account-service`, `transaction-service`, `fraud-detection-service`, `payment-service`, `notification-service`, `api-gateway`), run:
 
 ```powershell
 # Shared Redis env vars (matching .env)
@@ -326,16 +347,27 @@ $env:RAZORPAY_MOCK_ENABLED = "true"
 $env:RAZORPAY_WEBHOOK_SECRET = "test_webhook_secret"
 
 # Start a service
+cd backend/account-service
 .\mvnw.cmd spring-boot:run
 ```
 
 > **Live / Test Razorpay Mode:** Set `RAZORPAY_MOCK_ENABLED=false` and provide `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET`.
 
+### 4. Start the Next.js Frontend
+```powershell
+cd frontend
+npm install
+npm run dev
+# Open http://localhost:3000
+```
+
+Requests from the frontend go through a same-origin Next.js rewrite proxy (`/api/gateway/*` → `http://localhost:8080/*`), eliminating browser CORS friction and exposing live `X-RateLimit-Remaining` headers in the UI.
+
 ---
 
 ## Verified End-to-End Test Scenarios
 
-All flows were verified end-to-end through the API Gateway (`http://localhost:8080`) against Dockerized MySQL 8.4, Redis, Zookeeper, and Kafka:
+All flows were verified end-to-end both via API and **directly from the browser using Playwright** (**14/14 checks passed, 0 console/page errors**) against Dockerized MySQL 8.4, Redis, Zookeeper, and Kafka:
 
 | Scenario | Outcome |
 | --- | --- |
@@ -353,13 +385,16 @@ All flows were verified end-to-end through the API Gateway (`http://localhost:80
 
 ```text
 Banking_System/
-├── api-gateway/               # Spring Cloud Gateway WebFlux + Redis Rate Limiter (8080)
-├── account-service/           # Account management + Kafka balance/block consumer (8081)
-├── transaction-service/       # SAGA orchestrator + Redis OTP verification (8082)
-├── fraud-detection-service/   # Real-time Redis fraud checks (8083)
-├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks (8084)
-├── notification-service/      # Event-driven notification consumer (8085)
-├── docker-compose.yml         # MySQL 8.4, Redis, Zookeeper, Kafka
+├── backend/
+│   ├── api-gateway/               # Spring Cloud Gateway WebFlux + Redis Rate Limiter (8080)
+│   ├── account-service/           # Account management + Kafka balance/block consumer (8081)
+│   ├── transaction-service/       # SAGA orchestrator + Redis OTP verification (8082)
+│   ├── fraud-detection-service/   # Real-time Redis fraud checks (8083)
+│   ├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks (8084)
+│   └── notification-service/      # Event-driven notification consumer (8085)
+├── frontend/                      # Next.js 16 + TypeScript + Tailwind v4 UI (3000)
+├── docs/screenshots/              # Portfolio UI screenshots
+├── docker-compose.yml             # MySQL 8.4, Redis, Zookeeper, Kafka
 └── .gitignore
 ```
 
