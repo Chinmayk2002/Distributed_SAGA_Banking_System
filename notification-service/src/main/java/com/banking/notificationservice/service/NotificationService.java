@@ -32,8 +32,128 @@ public class NotificationService {
 
     }
 
-    private void sendAlert(String accountNumber,String subject, String message){
+    @KafkaListener(topics = "transaction.completed")
+    public void consumeTransactionCompleted(@Payload Map<String,Object> payload){
+        try {
+            String transactionId = (String) payload.get("transactionId");
+            String senderAccountNumber = (String) payload.get("senderAccountNumber");
+            String recieverAccountNumber = (String) payload.get("recieverAccountNumber");
+            Object ammount = payload.get("ammount");
+            String description = (String) payload.get("description");
 
+            log.info("Transaction completed notification - transactionId: {}, sender: {}, receiver: {}, ammount: {}",
+                    transactionId, senderAccountNumber, recieverAccountNumber, ammount);
+
+            sendAlert(senderAccountNumber,
+                    "TRANSACTION DEBIT ALERT",
+                    String.format("Your transfer of %s to account %s is completed. Transaction ID: %s. Description: %s",
+                            ammount, recieverAccountNumber, transactionId, description));
+
+            sendAlert(recieverAccountNumber,
+                    "TRANSACTION CREDIT ALERT",
+                    String.format("Your account has been credited with %s from account %s. Transaction ID: %s. Description: %s",
+                            ammount, senderAccountNumber, transactionId, description));
+        } catch (Exception e) {
+            log.error("Error handling transaction completed event: {}", e.getMessage());
+        }
+    }
+
+    @KafkaListener(topics = "fraud.detected")
+    public void consumeFraudDetected(@Payload Map<String,Object> payload){
+        try {
+            String transactionId = (String) payload.get("transactionId");
+            String accountNumber = (String) payload.get("accountNumber");
+            Object ammount = payload.get("ammount");
+            String reason = (String) payload.get("reason");
+            String status = (String) payload.get("status");
+
+            log.warn("Fraud detected notification - account: {}, transactionId: {}, ammount: {}, reason: {}, status: {}",
+                    accountNumber, transactionId, ammount, reason, status);
+
+            sendAlert(accountNumber,
+                    "SECURITY ALERT: ACCOUNT BLOCKED",
+                    String.format("Fraudulent activity was detected on your account. Transaction ID: %s, Amount: %s, Reason: %s, Status: %s. Your account has been blocked for security and the amount has been refunded.",
+                            transactionId, ammount, reason, status));
+        } catch (Exception e) {
+            log.error("Error handling fraud detected event: {}", e.getMessage());
+        }
+    }
+
+    @KafkaListener(topics = "transaction.refunded")
+    public void consumeTransactionRefunded(@Payload Map<String,Object> payload){
+        try {
+            String transactionId = (String) payload.get("transactionId");
+            String accountNumber = (String) payload.get("accountNumber");
+            Object ammount = payload.get("ammount");
+            String reason = (String) payload.get("reason");
+            String status = (String) payload.get("status");
+
+            log.info("Transaction refunded notification - account: {}, transactionId: {}, ammount: {}, reason: {}, status: {}",
+                    accountNumber, transactionId, ammount, reason, status);
+
+            sendAlert(accountNumber,
+                    "TRANSACTION REFUNDED",
+                    String.format("Your transaction has been refunded. Transaction ID: %s, Amount: %s, Reason: %s, Status: %s.",
+                            transactionId, ammount, reason, status));
+        } catch (Exception e) {
+            log.error("Error handling transaction refunded event: {}", e.getMessage());
+        }
+    }
+
+    @KafkaListener(topics = "payment.completed")
+    public void consumePaymentCompleted(@Payload Map<String,Object> payload){
+        try {
+            String paymentId = (String) payload.get("paymentId");
+            String razorpayOrderId = (String) payload.get("razorpayOrderId");
+            String razorpayPaymentId = (String) payload.get("razorpayPaymentId");
+            String accountNumber = (String) payload.get("accountNumber");
+            Object ammount = payload.get("ammount");
+            String currency = (String) payload.get("currency");
+            String status = (String) payload.get("status");
+
+            log.info("Payment completed notification - account: {}, paymentId: {}, orderId: {}, razorpayPaymentId: {}, ammount: {} {}, status: {}",
+                    accountNumber, paymentId, razorpayOrderId, razorpayPaymentId, ammount, currency, status);
+
+            sendAlert(accountNumber,
+                    "PAYMENT SUCCESSFUL",
+                    String.format("Your payment of %s %s has been completed. Payment ID: %s, Order ID: %s, Status: %s.",
+                            ammount, currency, paymentId, razorpayOrderId, status));
+        } catch (Exception e) {
+            log.error("Error handling payment completed event: {}", e.getMessage());
+        }
+    }
+
+    @KafkaListener(topics = "payment.failed")
+    public void consumePaymentFailed(@Payload Map<String,Object> payload){
+        try {
+            String paymentId = (String) payload.get("paymentId");
+            String razorpayOrderId = (String) payload.get("razorpayOrderId");
+            String razorpayPaymentId = (String) payload.get("razorpayPaymentId");
+            String accountNumber = (String) payload.get("accountNumber");
+            Object ammount = payload.get("ammount");
+            String currency = (String) payload.get("currency");
+            String reason = (String) payload.get("reason");
+            String status = (String) payload.get("status");
+
+            log.warn("Payment failed notification - account: {}, paymentId: {}, orderId: {}, razorpayPaymentId: {}, ammount: {} {}, reason: {}, status: {}",
+                    accountNumber, paymentId, razorpayOrderId, razorpayPaymentId, ammount, currency, reason, status);
+
+            sendAlert(accountNumber,
+                    "PAYMENT FAILED",
+                    String.format("Your payment of %s %s has failed. Payment ID: %s, Order ID: %s, Reason: %s, Status: %s.",
+                            ammount, currency, paymentId, razorpayOrderId, reason, status));
+        } catch (Exception e) {
+            log.error("Error handling payment failed event: {}", e.getMessage());
+        }
+    }
+
+    private void sendAlert(String accountNumber,String subject, String message){
+        log.info("==================================================");
+        log.info("NOTIFICATION ALERT");
+        log.info("Account : {}", accountNumber);
+        log.info("Subject : {}", subject);
+        log.info("Message : {}", message);
+        log.info("==================================================");
     }
 
 }
