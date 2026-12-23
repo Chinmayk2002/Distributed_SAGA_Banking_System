@@ -2,7 +2,7 @@ package com.banking.transactionservice.entity;
 
 public enum TransactionType {
     DEPOSIT,
-    WITHDRAWL,
+    WITHDRAWAL,
     PAYMENT,
     TRANSFER
 }

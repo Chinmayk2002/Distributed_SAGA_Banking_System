@@ -23,9 +23,13 @@ razorpay:
   key:
     id: ${RAZORPAY_KEY_ID:your_razorpay_key_id}
     secret: ${RAZORPAY_KEY_SECRET:your_razorpay_key_secret}
+  webhook:
+    secret: ${RAZORPAY_WEBHOOK_SECRET:}
+  mock:
+    enabled: ${RAZORPAY_MOCK_ENABLED:false}
 
 server:
-  port: 8083
+  port: 8084
 
 management:
   endpoints:

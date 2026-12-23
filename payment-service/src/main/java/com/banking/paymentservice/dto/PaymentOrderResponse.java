@@ -2,12 +2,10 @@ package com.banking.paymentservice.dto;
 
 import com.banking.paymentservice.entity.PaymentStatus;
 import lombok.AllArgsConstructor;
-import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
 
 @Data
 @NoArgsConstructor
@@ -22,7 +20,7 @@ public class PaymentOrderResponse {
 
     private String accountNumber;
 
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     private String currency;
 

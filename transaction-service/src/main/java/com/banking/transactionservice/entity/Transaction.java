@@ -1,17 +1,19 @@
 package com.banking.transactionservice.entity;
 
 import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.RequiredArgsConstructor;
 import org.hibernate.annotations.CreationTimestamp;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
+@Entity
+@Table(name = "transactions")
 @Data
 @NoArgsConstructor
-@RequiredArgsConstructor
+@AllArgsConstructor
 public class Transaction {
 
     @Id
@@ -22,10 +24,10 @@ public class Transaction {
     private String senderAccountNumber;
 
     @Column(nullable = false)
-    private String reciverAccountNumber;
+    private String receiverAccountNumber;
 
     @Column(nullable = false, precision = 15, scale = 2)
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)

@@ -18,11 +18,11 @@ public class TransferRequest {
     private String senderAccountNumber;
 
     @NotBlank(message = "required")
-    private String reciverAccountNumber;
+    private String receiverAccountNumber;
 
     @NotNull(message = "required")
     @Positive
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     private String description;
 

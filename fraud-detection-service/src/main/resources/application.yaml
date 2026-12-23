@@ -4,7 +4,8 @@ spring:
   data:
     redis:
       host: localhost
-      port: 6379
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
   kafka:
     bootstrap-servers: localhost:9092
     consumer:
@@ -27,7 +28,7 @@ account:
 fraud:
   max-transactions:
     per-minute: 5
-  suspicious-ammount:
+  suspicious-amount:
     multiplier: 5
   max-balance:
     percentage: 0.90

@@ -18,9 +18,9 @@ public class TransactionResponse {
 
     private String senderAccountNumber;
 
-    private String reciverAccountNumber;
+    private String receiverAccountNumber;
 
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     private TransactionType type;
 

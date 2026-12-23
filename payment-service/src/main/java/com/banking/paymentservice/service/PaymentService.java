@@ -8,6 +8,7 @@ import com.banking.paymentservice.repository.PaymentRepository;
 import com.razorpay.Order;
 import com.razorpay.RazorpayClient;
 import com.razorpay.RazorpayException;
+import com.razorpay.Utils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONObject;
@@ -35,6 +36,12 @@ public class PaymentService {
     @Value("${razorpay.key.secret}")
     private String razorpayKeySecret;
 
+    @Value("${razorpay.webhook.secret:}")
+    private String razorpayWebhookSecret;
+
+    @Value("${razorpay.mock.enabled:false}")
+    private boolean razorpayMockEnabled;
+
     private static final String DEFAULT_CURRENCY = "INR";
 
     private static final String PAYMENT_COMPLETED_TOPIC = "payment.completed";
@@ -43,32 +50,38 @@ public class PaymentService {
 
     // create razorpay payment order
     // create order in razorpay - save payment rec in db - return ord details to frontend - frontend show razorpay checkout page - user pays - razorpay calls webhook
-    public PaymentOrderResponse createPaymentOrder(CreatePaymentRequest request) throws RazorpayException{
-        log.info("Creating Razorpay payment order for account {} ammount {} {}",
-                request.getAccountNumber(), request.getAmmount(), DEFAULT_CURRENCY);
+    public PaymentOrderResponse createPaymentOrder(CreatePaymentRequest request) {
+        log.info("Creating Razorpay payment order for account {} amount {} {}",
+                request.getAccountNumber(), request.getAmount(), DEFAULT_CURRENCY);
 
         try {
-            RazorpayClient razorpayClient = new RazorpayClient(razorpayKeyId, razorpayKeySecret);
+            String razorpayOrderId;
+            if (razorpayMockEnabled) {
+                razorpayOrderId = "order_mock_" + UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+                log.info("Razorpay mock mode enabled - generated mock orderId {}", razorpayOrderId);
+            } else {
+                RazorpayClient razorpayClient = new RazorpayClient(razorpayKeyId, razorpayKeySecret);
 
-            // Razorpay expects the amount in the smallest currency unit (paise for INR)
-            long amountInPaise = request.getAmmount()
-                    .multiply(BigDecimal.valueOf(100))
-                    .longValueExact();
+                // Razorpay expects the amount in the smallest currency unit (paise for INR)
+                long amountInPaise = request.getAmount()
+                        .multiply(BigDecimal.valueOf(100))
+                        .longValueExact();
 
-            String receipt = "rcpt_" + System.currentTimeMillis() + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+                String receipt = "rcpt_" + System.currentTimeMillis() + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
 
-            JSONObject orderRequest = new JSONObject();
-            orderRequest.put("amount", amountInPaise);
-            orderRequest.put("currency", DEFAULT_CURRENCY);
-            orderRequest.put("receipt", receipt);
+                JSONObject orderRequest = new JSONObject();
+                orderRequest.put("amount", amountInPaise);
+                orderRequest.put("currency", DEFAULT_CURRENCY);
+                orderRequest.put("receipt", receipt);
 
-            Order razorpayOrder = razorpayClient.orders.create(orderRequest);
-            String razorpayOrderId = razorpayOrder.get("id");
+                Order razorpayOrder = razorpayClient.orders.create(orderRequest);
+                razorpayOrderId = razorpayOrder.get("id");
+            }
 
             Payment payment = Payment.builder()
                     .razorpayOrderId(razorpayOrderId)
                     .accountNumber(request.getAccountNumber())
-                    .ammount(request.getAmmount())
+                    .amount(request.getAmount())
                     .currency(DEFAULT_CURRENCY)
                     .status(PaymentStatus.CREATED)
                     .description(request.getDescription())
@@ -86,19 +99,36 @@ public class PaymentService {
         }
     }
 
-    public void handelWebHook(Map<String, Object> payload) {
-        log.info("Recieved Razorpay webhook: {}",payload.get("event"));
-
-        String event = (String) payload.get("event");
-
-        if("payment.captured".equals(event)){
-            handelPaymentSuccess(payload);
-        }else if("payment.failed".equals(event)){
-            handelPaymentFailure(payload);
+    public boolean verifyWebhookSignature(String rawPayload, String signature) {
+        if (razorpayWebhookSecret == null || razorpayWebhookSecret.isBlank()) {
+            log.warn("razorpay.webhook.secret is not configured - skipping webhook signature verification");
+            return true;
+        }
+        if (signature == null || signature.isBlank()) {
+            log.warn("Missing X-Razorpay-Signature header");
+            return false;
+        }
+        try {
+            return Utils.verifyWebhookSignature(rawPayload, signature, razorpayWebhookSecret);
+        } catch (RazorpayException e) {
+            log.error("Webhook signature verification failed: {}", e.getMessage());
+            return false;
         }
     }
 
-    private void handelPaymentSuccess(Map<String, Object> payload) {
+    public void handleWebhook(Map<String, Object> payload) {
+        log.info("Received Razorpay webhook: {}", payload.get("event"));
+
+        String event = (String) payload.get("event");
+
+        if ("payment.captured".equals(event)) {
+            handlePaymentSuccess(payload);
+        } else if ("payment.failed".equals(event)) {
+            handlePaymentFailure(payload);
+        }
+    }
+
+    private void handlePaymentSuccess(Map<String, Object> payload) {
         try {
             Map<String, Object> paymentEntity = extractPaymentEntity(payload);
             if (paymentEntity == null) {
@@ -125,7 +155,7 @@ public class PaymentService {
             completedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
             completedEvent.put("razorpayPaymentId", razorpayPaymentId);
             completedEvent.put("accountNumber", payment.getAccountNumber());
-            completedEvent.put("ammount", payment.getAmmount());
+            completedEvent.put("amount", payment.getAmount());
             completedEvent.put("currency", payment.getCurrency());
             completedEvent.put("status", PaymentStatus.COMPLETED.name());
 
@@ -136,7 +166,7 @@ public class PaymentService {
         }
     }
 
-    private void handelPaymentFailure(Map<String, Object> payload) {
+    private void handlePaymentFailure(Map<String, Object> payload) {
         try {
             Map<String, Object> paymentEntity = extractPaymentEntity(payload);
             if (paymentEntity == null) {
@@ -168,7 +198,7 @@ public class PaymentService {
             failedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
             failedEvent.put("razorpayPaymentId", razorpayPaymentId);
             failedEvent.put("accountNumber", payment.getAccountNumber());
-            failedEvent.put("ammount", payment.getAmmount());
+            failedEvent.put("amount", payment.getAmount());
             failedEvent.put("currency", payment.getCurrency());
             failedEvent.put("reason", failureReason);
             failedEvent.put("status", PaymentStatus.FAILED.name());
@@ -209,7 +239,7 @@ public class PaymentService {
                 payment.getRazorpayOrderId(),
                 razorpayKeyId,
                 payment.getAccountNumber(),
-                payment.getAmmount(),
+                payment.getAmount(),
                 payment.getCurrency(),
                 payment.getStatus()
         );

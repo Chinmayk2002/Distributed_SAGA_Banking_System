@@ -17,17 +17,17 @@ public class AccountEventConsumer {
     private final AccountService accountService;
 
     // consume transaction completed events from kafka
-    // credits reciver acc if no fraud detected
+    // credits receiver acc if no fraud detected
     @KafkaListener(topics = "transaction.completed")
     public void consumeTransaction(@Payload Map<String,Object> payload){
 
         try {
             String receiverAccount = (String) payload.get("receiverAccountNumber");
-            BigDecimal ammount = new BigDecimal(payload.get("ammount").toString());
+            BigDecimal amount = new BigDecimal(payload.get("amount").toString());
 
-            log.info("Crediting account: {} ammount: {}", receiverAccount, ammount);
+            log.info("Crediting account: {} amount: {}", receiverAccount, amount);
 
-            accountService.creditBalance(receiverAccount,ammount);
+            accountService.creditBalance(receiverAccount, amount);
 
         } catch (Exception e) {
             log.error("Error Crediting Account: {}", e.getMessage());

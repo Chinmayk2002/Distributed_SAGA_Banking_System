@@ -1,6 +1,5 @@
 package com.banking.transactionservice.service;
 
-import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.entity.Transaction;
 import com.banking.transactionservice.entity.TransactionStatus;
 import com.banking.transactionservice.repository.TransactionRepository;
@@ -12,6 +11,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Service;
 
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -29,7 +29,9 @@ public class TransactionEventConsumer {
 
     private final KafkaTemplate<String,Object> kafkaTemplate;
 
-    private  static  final String TRANSACTION_OTP_GENERATED_TOPIC = "transaction.otp.generated";
+    private static final String TRANSACTION_OTP_GENERATED_TOPIC = "transaction.otp.generated";
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     static final long OTP_EXPIRY_MINUTES = 5;
     // consume verification.required - generate otp and ask user to verify
@@ -45,7 +47,7 @@ public class TransactionEventConsumer {
             log.info("Verification Required - transaction {} reason {}", transactionId, reason);
 
             Transaction transaction = transactionRepository.findById(transactionId)
-                    .orElseThrow(()-> new RuntimeException("Transaction Not Found" + transactionId));
+                    .orElseThrow(() -> new RuntimeException("Transaction Not Found: " + transactionId));
 
             // idempotency guard
 
@@ -55,10 +57,10 @@ public class TransactionEventConsumer {
             }
 
             // generate 6 digit otp
-            String otp = String.format("%06d",(Math.random()*900000)+100000);
+            String otp = String.format("%06d", SECURE_RANDOM.nextInt(900000) + 100000);
 
             // store otp in redis - expires 5 min
-            String otpKey = "verification:otp"+transactionId;
+            String otpKey = "verification:otp:" + transactionId;
             redisTemplate.opsForValue().set(otpKey,otp, OTP_EXPIRY_MINUTES, TimeUnit.MINUTES);
 
             //update status
@@ -67,13 +69,13 @@ public class TransactionEventConsumer {
 
             log.info("OTP generated for transaction {} expires in {} mins", transactionId, OTP_EXPIRY_MINUTES);
 
-            // notify user - publishing event consumed by notification service whih calls verify otp in transaction service
+            // notify user - publishing event consumed by notification service which calls verify otp in transaction service
             Map<String,Object> otpEvent = new HashMap<>();
             otpEvent.put("transactionId",transactionId);
             otpEvent.put("accountNumber",accountNumber);
             otpEvent.put("reason",reason);
             otpEvent.put("otp",otp);
-            otpEvent.put("ammount",payload.get("ammount"));
+            otpEvent.put("amount", payload.get("amount"));
 
             kafkaTemplate.send(TRANSACTION_OTP_GENERATED_TOPIC,transactionId, otpEvent);
 

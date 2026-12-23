@@ -19,7 +19,7 @@ public class CreatePaymentRequest {
 
     @NotNull(message = "Amount required")
     @Positive(message = "Amount must be positive")
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     private String description;
 }

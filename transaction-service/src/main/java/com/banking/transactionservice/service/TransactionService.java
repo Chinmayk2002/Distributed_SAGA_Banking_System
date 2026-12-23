@@ -46,19 +46,19 @@ public class TransactionService {
     // saga step 1 initiate transfer - deduct from sender via feign(account service client) - save transaction as processing - publish event to kafka for fraud check
     public TransactionResponse transfer(TransferRequest transferRequest){
         log.info("saga start - transfer: {} -> {} amount:{}",
-                transferRequest.getReciverAccountNumber(),
                 transferRequest.getSenderAccountNumber(),
-                transferRequest.getAmmount());
+                transferRequest.getReceiverAccountNumber(),
+                transferRequest.getAmount());
 
 
         // saga deduct from sender
-        accountServiceClient.deductBalance(transferRequest.getSenderAccountNumber(), transferRequest.getAmmount());
+        accountServiceClient.deductBalance(transferRequest.getSenderAccountNumber(), transferRequest.getAmount());
 
         // save transaction as processing
         Transaction transaction = new Transaction();
         transaction.setSenderAccountNumber(transferRequest.getSenderAccountNumber());
-        transaction.setReciverAccountNumber(transferRequest.getReciverAccountNumber());
-        transaction.setAmmount(transferRequest.getAmmount());
+        transaction.setReceiverAccountNumber(transferRequest.getReceiverAccountNumber());
+        transaction.setAmount(transferRequest.getAmount());
         transaction.setType(TransactionType.TRANSFER);
         transaction.setStatus(TransactionStatus.PROCESSING);
         transaction.setDescription(transferRequest.getDescription());
@@ -69,7 +69,12 @@ public class TransactionService {
                 savedTransaction.getId(), savedTransaction.getReferenceNumber());
 
         // publish for fraud check
-        TransactionInitiatedEvent transactionInitiatedEvent = new TransactionInitiatedEvent(savedTransaction.getId(),savedTransaction.getSenderAccountNumber(),savedTransaction.getReciverAccountNumber(),savedTransaction.getAmmount(),savedTransaction.getDescription());
+        TransactionInitiatedEvent transactionInitiatedEvent = new TransactionInitiatedEvent(
+                savedTransaction.getId(),
+                savedTransaction.getSenderAccountNumber(),
+                savedTransaction.getReceiverAccountNumber(),
+                savedTransaction.getAmount(),
+                savedTransaction.getDescription());
 
         kafkaTemplate.send(TRANSACTION_INITIATED_TOPIC,savedTransaction.getId(),transactionInitiatedEvent);
 
@@ -97,8 +102,8 @@ public class TransactionService {
         TransactionResponse response = new TransactionResponse();
         response.setId(transaction.getId());
         response.setSenderAccountNumber(transaction.getSenderAccountNumber());
-        response.setReciverAccountNumber(transaction.getReciverAccountNumber());
-        response.setAmmount(transaction.getAmmount());
+        response.setReceiverAccountNumber(transaction.getReceiverAccountNumber());
+        response.setAmount(transaction.getAmount());
         response.setType(transaction.getType());
         response.setStatus(transaction.getStatus());
         response.setDescription(transaction.getDescription());
@@ -115,20 +120,20 @@ public class TransactionService {
         Transaction transaction = transactionRepository.findById(transactionId)
                 .orElseThrow(()-> new RuntimeException("Transaction not found " + transactionId));
 
-        String otpKey =  "verification:otp"+transactionId;
+        String otpKey = "verification:otp:" + transactionId;
         String storedOTP = redisTemplate.opsForValue().get(otpKey);
 
         if(storedOTP==null){
             // otp expired
             log.warn("otp expired for transaction {} ", transactionId);
-            compensateTransaction(transaction,"OTP expired - transaction cancelled and ammount refunded");
+            compensateTransaction(transaction,"OTP expired - transaction cancelled and amount refunded");
 
             return mapToResponse(transaction);
         }
 
         if(!storedOTP.equals(otp)){
             // block account and refund
-            log.warn("wrong top blocking account and refunding transaction {}", transactionId);
+            log.warn("wrong OTP blocking account and refunding transaction {}", transactionId);
             redisTemplate.delete(otpKey);
             blockAccountAndCompensate(transaction,"Wrong OTP entered - transaction cancelled and account blocked for security");
 
@@ -144,13 +149,13 @@ public class TransactionService {
     }
 
     private void compensateTransaction(Transaction transaction, String reason){
-        log.warn("SAGA COMPENSATION - refunding {} ammount {}", transaction.getSenderAccountNumber(), transaction.getAmmount());
+        log.warn("SAGA COMPENSATION - refunding {} amount {}", transaction.getSenderAccountNumber(), transaction.getAmount());
 
-        // credit money back synchronously to sender synchronously via feing client
-        accountServiceClient.creditBalance(transaction.getSenderAccountNumber(),transaction.getAmmount());
+        // credit money back synchronously to sender via feign client
+        accountServiceClient.creditBalance(transaction.getSenderAccountNumber(), transaction.getAmount());
 
         transaction.setStatus(TransactionStatus.FLAGGED);
-        transaction.setFailureReason(reason+" - SAGA compensation executed ammount refunded at "+ LocalDateTime.now());
+        transaction.setFailureReason(reason + " - SAGA compensation executed amount refunded at " + LocalDateTime.now());
 
         transactionRepository.save(transaction);
 
@@ -159,7 +164,7 @@ public class TransactionService {
         Map<String,Object> refundEvent = new HashMap<>();
         refundEvent.put("transactionId", transaction.getId());
         refundEvent.put("accountNumber", transaction.getSenderAccountNumber());
-        refundEvent.put("ammount", transaction.getAmmount());
+        refundEvent.put("amount", transaction.getAmount());
         refundEvent.put("reason", reason);
         refundEvent.put("status", transaction.getStatus().name());
 
@@ -179,7 +184,7 @@ public class TransactionService {
         Map<String,Object> fraudEvent = new HashMap<>();
         fraudEvent.put("transactionId", transaction.getId());
         fraudEvent.put("accountNumber", transaction.getSenderAccountNumber());
-        fraudEvent.put("ammount", transaction.getAmmount());
+        fraudEvent.put("amount", transaction.getAmount());
         fraudEvent.put("reason", reason);
         fraudEvent.put("status", transaction.getStatus().name());
 
@@ -190,9 +195,9 @@ public class TransactionService {
     }
 
     private void completeTransaction(Transaction transaction){
-        log.info("SAGA COMPLETE - transaction {} sender {} -> receiver {} ammount {}",
+        log.info("SAGA COMPLETE - transaction {} sender {} -> receiver {} amount {}",
                 transaction.getId(), transaction.getSenderAccountNumber(),
-                transaction.getReciverAccountNumber(), transaction.getAmmount());
+                transaction.getReceiverAccountNumber(), transaction.getAmount());
 
         transaction.setStatus(TransactionStatus.COMPLETED);
         transaction.setCompletedAt(LocalDateTime.now());
@@ -202,8 +207,8 @@ public class TransactionService {
         TransactionCompletedEvent transactionCompletedEvent = new TransactionCompletedEvent(
                 transaction.getId(),
                 transaction.getSenderAccountNumber(),
-                transaction.getReciverAccountNumber(),
-                transaction.getAmmount(),
+                transaction.getReceiverAccountNumber(),
+                transaction.getAmount(),
                 transaction.getDescription());
 
         kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, transaction.getId(), transactionCompletedEvent);

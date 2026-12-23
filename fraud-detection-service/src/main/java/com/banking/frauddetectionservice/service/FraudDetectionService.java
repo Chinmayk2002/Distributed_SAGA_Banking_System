@@ -33,80 +33,79 @@ public class FraudDetectionService {
     @Value("${fraud.max-transactions.per-minute}")
     private int maxTransactionsPerMinute;
 
-    @Value("${fraud.suspicious-ammount.multiplier}")
-    private double suspicicousAmmountMultiplier;
+    @Value("${fraud.suspicious-amount.multiplier}")
+    private double suspiciousAmountMultiplier;
 
     @Value("${fraud.max-balance.percentage}")
     private double maxBalancePercentage;
 
     public void checkTransaction(Map<String,Object> payload){
         String transactionId = (String) payload.get("transactionId");
-        String accountNumber = (String) payload.get("senaderAccountNumber");
-        BigDecimal ammount = new BigDecimal( payload.get("ammount").toString());
+        String accountNumber = (String) payload.get("senderAccountNumber");
+        BigDecimal amount = new BigDecimal(payload.get("amount").toString());
 
-//        fetch real balance from account service
+        // fetch real balance from account service
         BigDecimal senderBalance = accountServiceClient.getBalance(accountNumber);
 
-        log.info("Checking Transaction {} account {} ammount {} balance {}", transactionId,accountNumber,ammount, senderBalance);
+        log.info("Checking Transaction {} account {} amount {} balance {}", transactionId, accountNumber, amount, senderBalance);
 
         // perform fraud checks
 
-        FraudCheckResult result = performFraudChecks(accountNumber,ammount,senderBalance);
+        FraudCheckResult result = performFraudChecks(accountNumber, amount, senderBalance);
 
         if(result.isFraud()){
             log.info("Suspicious activity detected in account {} "+
-                    "reason: {} - requesting OPT verification",
-                    accountNumber,result.getReason());
+                    "reason: {} - requesting OTP verification",
+                    accountNumber, result.getReason());
 
-            Map<String,Object> verificationEvent =  new HashMap<>();
-            verificationEvent.put("transactionId",transactionId);
+            Map<String,Object> verificationEvent = new HashMap<>();
+            verificationEvent.put("transactionId", transactionId);
             verificationEvent.put("accountNumber", accountNumber);
-            verificationEvent.put("ammount", ammount);
+            verificationEvent.put("amount", amount);
             verificationEvent.put("reason", result.getReason());
             verificationEvent.put("status", "PENDING_VERIFICATION");
 
-            kafkaTemplate.send(VERIFICATION_REQUIRED_TOPIC,transactionId,verificationEvent);
+            kafkaTemplate.send(VERIFICATION_REQUIRED_TOPIC, transactionId, verificationEvent);
 
         }else {
             // clean transaction
             log.info("Transaction clean");
 
-            Map<String,Object> transactionCleanEvent =  new HashMap<>();
-            transactionCleanEvent.put("transactionId",transactionId);
+            Map<String,Object> transactionCleanEvent = new HashMap<>();
+            transactionCleanEvent.put("transactionId", transactionId);
             transactionCleanEvent.put("isFraud", false);
             transactionCleanEvent.put("reason", null);
 
-            kafkaTemplate.send(FRAUD_CHECK_CLEAN_RESULT_TOPIC, transactionId,transactionCleanEvent);
+            kafkaTemplate.send(FRAUD_CHECK_CLEAN_RESULT_TOPIC, transactionId, transactionCleanEvent);
 
         }
 
     }
 
     private FraudCheckResult performFraudChecks(String accountNumber,
-                                                BigDecimal ammount,
+                                                BigDecimal amount,
                                                 BigDecimal senderBalance){
-        // velocity check - more than 5 transactions under 1 min is suspicious
+        // velocity check - more than maxTransactionsPerMinute transactions under 1 min is suspicious
         if(isVelocityExceeded(accountNumber)){
-            return new FraudCheckResult(true,"Too many transactions in 60 second");
+            return new FraudCheckResult(true, "Too many transactions in 60 seconds");
         }
 
-        // transaction is 5x his average transactions ammmount
-
-        if (isAmmountSuspicious(accountNumber,ammount)){
-            return new FraudCheckResult(true, "Unusual transaction ammouunt: exceeds 3x your average");
+        // transaction exceeds suspiciousAmountMultiplier * average transaction amount
+        if (isAmountSuspicious(accountNumber, amount)){
+            return new FraudCheckResult(true, "Unusual transaction amount: exceeds " + suspiciousAmountMultiplier + "x your average");
         }
 
-        // balance check - transaction is 90% of users balance;
-
-        if(senderBalance.compareTo(BigDecimal.ZERO)>0 && isBalanceCheckFailed(senderBalance,ammount)){
-            return new FraudCheckResult(true, "Transaction exceeds 90% of account balance");
+        // balance check - transaction exceeds configured percentage of user's balance
+        if(senderBalance.compareTo(BigDecimal.ZERO)>0 && isBalanceCheckFailed(senderBalance, amount)){
+            int percent = (int) Math.round(maxBalancePercentage * 100);
+            return new FraudCheckResult(true, "Transaction exceeds " + percent + "% of account balance");
         }
 
         return new FraudCheckResult(false, null);
     }
 
     private boolean isVelocityExceeded(String accountNumber){
-        String key = "fraud:velocity"+accountNumber;
+        String key = "fraud:velocity:" + accountNumber;
         Long count = redisTemplate.opsForValue().increment(key);
         if (count!=null && count ==1){
             redisTemplate.expire(key,60, TimeUnit.SECONDS);
@@ -117,34 +116,35 @@ public class FraudDetectionService {
         return count != null && count > maxTransactionsPerMinute;
     }
 
-    private boolean isAmmountSuspicious(String accountNumber, BigDecimal ammount){
-        String avgKey = "fraud:avg_ammount"+accountNumber;
+    private boolean isAmountSuspicious(String accountNumber, BigDecimal amount){
+        String avgKey = "fraud:avg_amount:" + accountNumber;
         String avgStr = redisTemplate.opsForValue().get(avgKey);
 
         if(avgStr==null){
-            redisTemplate.opsForValue().set(avgKey,ammount.toString());
+            redisTemplate.opsForValue().set(avgKey, amount.toString());
             return false;
         }
 
-        BigDecimal avgAmmount = new BigDecimal(avgStr);
-        BigDecimal threshold =  avgAmmount.multiply(BigDecimal.valueOf(suspicicousAmmountMultiplier));
+        BigDecimal avgAmount = new BigDecimal(avgStr);
+        BigDecimal threshold = avgAmount.multiply(BigDecimal.valueOf(suspiciousAmountMultiplier));
+        boolean suspicious = amount.compareTo(threshold) > 0;
 
-        // update running avg
+        // update running avg only for non-suspicious transactions so spikes don't skew future checks
+        if (!suspicious) {
+            BigDecimal newAvg = avgAmount.add(amount).divide(BigDecimal.valueOf(2), 2, RoundingMode.HALF_UP);
+            redisTemplate.opsForValue().set(avgKey, newAvg.toString());
+        }
 
-        BigDecimal newAvg = avgAmmount.add(ammount).divide(BigDecimal.valueOf(2),2, RoundingMode.HALF_UP);
+        log.info("Amount check - amount {} threshold {} suspicious {}", amount, threshold, suspicious);
 
-        redisTemplate.opsForValue().set(avgKey,newAvg.toString());
-
-        log.info("Ammount check - ammount {} threshold {} suspicious {}",ammount,threshold,ammount.compareTo(threshold)>0);
-
-        return ammount.compareTo(threshold)>0;
+        return suspicious;
     }
 
-    private boolean isBalanceCheckFailed(BigDecimal senderBalance, BigDecimal ammount){
+    private boolean isBalanceCheckFailed(BigDecimal senderBalance, BigDecimal amount){
         BigDecimal maxAllowed = senderBalance.multiply(BigDecimal.valueOf(maxBalancePercentage));
 
-        log.info("Balance check ammount {} maxallowed {} suspicious {}", ammount, maxAllowed, ammount.compareTo(maxAllowed)>0);
+        log.info("Balance check amount {} maxAllowed {} suspicious {}", amount, maxAllowed, amount.compareTo(maxAllowed)>0);
 
-        return  ammount.compareTo(maxAllowed)>0;
+        return amount.compareTo(maxAllowed)>0;
     }
 }

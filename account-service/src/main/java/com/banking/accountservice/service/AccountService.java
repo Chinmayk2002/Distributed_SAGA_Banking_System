@@ -41,14 +41,14 @@ public class AccountService {
                         :new BigDecimal("500000"));
 
         Account savedAccount = accountRepository.save(account);
-        log.info("Account created", savedAccount.getAccountNumber());
+        log.info("Account created: {}", savedAccount.getAccountNumber());
 
         return mapToResponse(savedAccount);
     }
 
     // deduct amount called by transaction service
-    public void deductBalance(String accountNumber, BigDecimal ammount){
-        log.info("Deducting Balance {} form : {}",ammount,accountNumber);
+    public void deductBalance(String accountNumber, BigDecimal amount){
+        log.info("Deducting Balance {} from : {}", amount, accountNumber);
         Account account = accountRepository.findByAccountNumber(accountNumber)
                 .orElseThrow(()->new RuntimeException("Account not found"));
 
@@ -56,18 +56,18 @@ public class AccountService {
             throw new RuntimeException("Account not active "+accountNumber);
         }
 
-        if(account.getBalance().compareTo(ammount)<0){
+        if(account.getBalance().compareTo(amount)<0){
             throw new RuntimeException("Insufficient Balance for "+accountNumber);
         }
 
-        account.setBalance(account.getBalance().subtract(ammount));
+        account.setBalance(account.getBalance().subtract(amount));
         accountRepository.save(account);
         log.info("Balance updated. New Balance: {}", account.getBalance());
     }
 
 //    called by transactional service via kafka
-    public void creditBalance(String accountNumber, BigDecimal ammount){
-        log.info("Crediting Balance {} to : {}",ammount,accountNumber);
+    public void creditBalance(String accountNumber, BigDecimal amount){
+        log.info("Crediting Balance {} to : {}", amount, accountNumber);
         Account account = accountRepository.findByAccountNumber(accountNumber)
                 .orElseThrow(()->new RuntimeException("Account not found"));
 
@@ -76,7 +76,7 @@ public class AccountService {
         }
 
 
-        account.setBalance(account.getBalance().add(ammount));
+        account.setBalance(account.getBalance().add(amount));
         accountRepository.save(account);
         log.info("Balance updated. New Balance: {}", account.getBalance());
     }

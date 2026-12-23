@@ -33,7 +33,7 @@ public class Payment {
     private String accountNumber;
 
     @Column(nullable = false, precision = 15, scale = 2)
-    private BigDecimal ammount;
+    private BigDecimal amount;
 
     @Column(nullable = false)
     private String currency;
