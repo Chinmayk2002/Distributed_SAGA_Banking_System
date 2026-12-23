@@ -1,6 +1,9 @@
 name: banking-system
 
 services:
+  # ============================================================
+  # Infrastructure Services (bound to localhost for EC2 safety)
+  # ============================================================
   mysql:
     image: mysql:8.4
     container_name: banking-mysql
@@ -9,7 +12,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       TZ: ${TZ:-UTC}
     ports:
-      - "${MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -30,7 +33,7 @@ services:
       REDISCLI_AUTH: ${REDIS_PASSWORD}
     command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -52,7 +55,7 @@ services:
       ZOOKEEPER_INIT_LIMIT: 5
       ZOOKEEPER_SYNC_LIMIT: 2
     ports:
-      - "${ZOOKEEPER_PORT:-2181}:2181"
+      - "127.0.0.1:${ZOOKEEPER_PORT:-2181}:2181"
     volumes:
       - zookeeper_data:/var/lib/zookeeper/data
       - zookeeper_log:/var/lib/zookeeper/log
@@ -73,7 +76,7 @@ services:
       zookeeper:
         condition: service_healthy
     ports:
-      - "${KAFKA_PORT:-9092}:9092"
+      - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -87,6 +90,7 @@ services:
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xmx512m -Xms256m}
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
@@ -95,6 +99,148 @@ services:
       timeout: 10s
       retries: 10
       start_period: 30s
+    networks:
+      - banking-net
+
+  # ============================================================
+  # Banking Microservices (pulled from Amazon ECR)
+  # ============================================================
+  account-service:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/account-service:${IMAGE_TAG:-latest}
+    container_name: banking-account-service
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "127.0.0.1:8081:8081"
+    networks:
+      - banking-net
+
+  transaction-service:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/transaction-service:${IMAGE_TAG:-latest}
+    container_name: banking-transaction-service
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      account-service:
+        condition: service_started
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "127.0.0.1:8082:8082"
+    networks:
+      - banking-net
+
+  fraud-detection-service:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/fraud-detection-service:${IMAGE_TAG:-latest}
+    container_name: banking-fraud-detection-service
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      account-service:
+        condition: service_started
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "127.0.0.1:8083:8083"
+    networks:
+      - banking-net
+
+  payment-service:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/payment-service:${IMAGE_TAG:-latest}
+    container_name: banking-payment-service
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      RAZORPAY_MOCK_ENABLED: ${RAZORPAY_MOCK_ENABLED:-true}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-your_razorpay_key_id}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-your_razorpay_key_secret}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "127.0.0.1:8084:8084"
+    networks:
+      - banking-net
+
+  notification-service:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/notification-service:${IMAGE_TAG:-latest}
+    container_name: banking-notification-service
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "127.0.0.1:8085:8085"
+    networks:
+      - banking-net
+
+  api-gateway:
+    image: ${ECR_REGISTRY:-539247465418.dkr.ecr.us-east-1.amazonaws.com}/banking-system/api-gateway:${IMAGE_TAG:-latest}
+    container_name: banking-api-gateway
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      account-service:
+        condition: service_started
+      transaction-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      TRANSACTION_SERVICE_URL: http://transaction-service:8082
+      PAYMENT_SERVICE_URL: http://payment-service:8084
+      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseContainerSupport -Xmx256m -Xms128m}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
     networks:
       - banking-net
 
