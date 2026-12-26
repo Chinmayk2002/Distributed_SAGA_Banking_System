@@ -5,10 +5,13 @@ import com.banking.accountservice.dto.CreateAccountRequest;
 import com.banking.accountservice.entity.Account;
 import com.banking.accountservice.entity.AccountStatus;
 import com.banking.accountservice.entity.AccountType;
+import com.banking.accountservice.entity.ProcessedEvent;
 import com.banking.accountservice.repository.AccountRepository;
+import com.banking.accountservice.repository.ProcessedEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.security.SecureRandom;
@@ -18,6 +21,7 @@ import java.security.SecureRandom;
 @RequiredArgsConstructor
 public class AccountService {
     private final AccountRepository accountRepository;
+    private final ProcessedEventRepository processedEventRepository;
     private static SecureRandom secureRandom = new SecureRandom();
 
     public AccountResponse createAccount(CreateAccountRequest request){
@@ -98,6 +102,36 @@ public class AccountService {
             account.setStatus(AccountStatus.BLOCKED);
             accountRepository.save(account);
             log.info("Account Blocked: {}",accountNumber);
+    }
+
+    @Transactional
+    public boolean processTransactionCompleted(String transactionId, String receiverAccountNumber, BigDecimal amount) {
+        String eventKey = "transaction.completed:" + transactionId;
+        if (processedEventRepository.existsById(eventKey)) {
+            log.warn("Duplicate transaction.completed event skipped for transaction {}", transactionId);
+            return false;
+        }
+        processedEventRepository.saveAndFlush(ProcessedEvent.builder()
+                .eventKey(eventKey)
+                .topic("transaction.completed")
+                .build());
+        creditBalance(receiverAccountNumber, amount);
+        return true;
+    }
+
+    @Transactional
+    public boolean processFraudDetected(String transactionId, String accountNumber) {
+        String eventKey = "fraud.detected:" + transactionId;
+        if (processedEventRepository.existsById(eventKey)) {
+            log.warn("Duplicate fraud.detected event skipped for transaction {}", transactionId);
+            return false;
+        }
+        processedEventRepository.saveAndFlush(ProcessedEvent.builder()
+                .eventKey(eventKey)
+                .topic("fraud.detected")
+                .build());
+        blockAccount(accountNumber);
+        return true;
     }
 
     public AccountResponse getAccount(String accountNumber){

@@ -13,8 +13,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONObject;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
@@ -28,7 +28,9 @@ public class PaymentService {
 
     private final PaymentRepository paymentRepository;
 
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final OutboxService outboxService;
+
+    private static final String AGGREGATE_TYPE = "PAYMENT";
 
     @Value("${razorpay.key.id}")
     private String razorpayKeyId;
@@ -116,6 +118,7 @@ public class PaymentService {
         }
     }
 
+    @Transactional
     public void handleWebhook(Map<String, Object> payload) {
         log.info("Received Razorpay webhook: {}", payload.get("event"));
 
@@ -129,85 +132,91 @@ public class PaymentService {
     }
 
     private void handlePaymentSuccess(Map<String, Object> payload) {
-        try {
-            Map<String, Object> paymentEntity = extractPaymentEntity(payload);
-            if (paymentEntity == null) {
-                return;
-            }
-
-            String razorpayOrderId = (String) paymentEntity.get("order_id");
-            String razorpayPaymentId = (String) paymentEntity.get("id");
-
-            Payment payment = paymentRepository.findByRazorpayOrderId(razorpayOrderId)
-                    .orElseThrow(() -> new RuntimeException("Payment not found for orderId: " + razorpayOrderId));
-
-            if (payment.getStatus() == PaymentStatus.COMPLETED) {
-                log.warn("Payment {} already COMPLETED - skipping duplicate webhook", payment.getId());
-                return;
-            }
-
-            payment.setRazorpayPaymentId(razorpayPaymentId);
-            payment.setStatus(PaymentStatus.COMPLETED);
-            paymentRepository.save(payment);
-
-            Map<String, Object> completedEvent = new HashMap<>();
-            completedEvent.put("paymentId", payment.getId());
-            completedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
-            completedEvent.put("razorpayPaymentId", razorpayPaymentId);
-            completedEvent.put("accountNumber", payment.getAccountNumber());
-            completedEvent.put("amount", payment.getAmount());
-            completedEvent.put("currency", payment.getCurrency());
-            completedEvent.put("status", PaymentStatus.COMPLETED.name());
-
-            kafkaTemplate.send(PAYMENT_COMPLETED_TOPIC, payment.getId(), completedEvent);
-            log.info("Payment {} marked COMPLETED and published to {}", payment.getId(), PAYMENT_COMPLETED_TOPIC);
-        } catch (Exception e) {
-            log.error("Error handling payment success webhook: {}", e.getMessage());
+        Map<String, Object> paymentEntity = extractPaymentEntity(payload);
+        if (paymentEntity == null) {
+            return;
         }
+
+        String razorpayOrderId = (String) paymentEntity.get("order_id");
+        String razorpayPaymentId = (String) paymentEntity.get("id");
+
+        Payment payment = paymentRepository.findByRazorpayOrderId(razorpayOrderId)
+                .orElseThrow(() -> new RuntimeException("Payment not found for orderId: " + razorpayOrderId));
+
+        if (payment.getStatus() == PaymentStatus.COMPLETED) {
+            log.warn("Payment {} already COMPLETED - skipping duplicate webhook", payment.getId());
+            return;
+        }
+
+        payment.setRazorpayPaymentId(razorpayPaymentId);
+        payment.setStatus(PaymentStatus.COMPLETED);
+        paymentRepository.save(payment);
+
+        Map<String, Object> completedEvent = new HashMap<>();
+        completedEvent.put("paymentId", payment.getId());
+        completedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
+        completedEvent.put("razorpayPaymentId", razorpayPaymentId);
+        completedEvent.put("accountNumber", payment.getAccountNumber());
+        completedEvent.put("amount", payment.getAmount());
+        completedEvent.put("currency", payment.getCurrency());
+        completedEvent.put("status", PaymentStatus.COMPLETED.name());
+
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                payment.getId(),
+                "PAYMENT_COMPLETED",
+                PAYMENT_COMPLETED_TOPIC,
+                payment.getId(),
+                completedEvent
+        );
+        log.info("Payment {} marked COMPLETED and queued in outbox for {}", payment.getId(), PAYMENT_COMPLETED_TOPIC);
     }
 
     private void handlePaymentFailure(Map<String, Object> payload) {
-        try {
-            Map<String, Object> paymentEntity = extractPaymentEntity(payload);
-            if (paymentEntity == null) {
-                return;
-            }
-
-            String razorpayOrderId = (String) paymentEntity.get("order_id");
-            String razorpayPaymentId = (String) paymentEntity.get("id");
-            String failureReason = paymentEntity.get("error_description") != null
-                    ? paymentEntity.get("error_description").toString()
-                    : "Payment failed";
-
-            Payment payment = paymentRepository.findByRazorpayOrderId(razorpayOrderId)
-                    .orElseThrow(() -> new RuntimeException("Payment not found for orderId: " + razorpayOrderId));
-
-            if (payment.getStatus() == PaymentStatus.FAILED || payment.getStatus() == PaymentStatus.COMPLETED) {
-                log.warn("Payment {} already in terminal status {} - skipping webhook",
-                        payment.getId(), payment.getStatus());
-                return;
-            }
-
-            payment.setRazorpayPaymentId(razorpayPaymentId);
-            payment.setStatus(PaymentStatus.FAILED);
-            payment.setFailureReason(failureReason);
-            paymentRepository.save(payment);
-
-            Map<String, Object> failedEvent = new HashMap<>();
-            failedEvent.put("paymentId", payment.getId());
-            failedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
-            failedEvent.put("razorpayPaymentId", razorpayPaymentId);
-            failedEvent.put("accountNumber", payment.getAccountNumber());
-            failedEvent.put("amount", payment.getAmount());
-            failedEvent.put("currency", payment.getCurrency());
-            failedEvent.put("reason", failureReason);
-            failedEvent.put("status", PaymentStatus.FAILED.name());
-
-            kafkaTemplate.send(PAYMENT_FAILED_TOPIC, payment.getId(), failedEvent);
-            log.info("Payment {} marked FAILED and published to {}", payment.getId(), PAYMENT_FAILED_TOPIC);
-        } catch (Exception e) {
-            log.error("Error handling payment failure webhook: {}", e.getMessage());
+        Map<String, Object> paymentEntity = extractPaymentEntity(payload);
+        if (paymentEntity == null) {
+            return;
         }
+
+        String razorpayOrderId = (String) paymentEntity.get("order_id");
+        String razorpayPaymentId = (String) paymentEntity.get("id");
+        String failureReason = paymentEntity.get("error_description") != null
+                ? paymentEntity.get("error_description").toString()
+                : "Payment failed";
+
+        Payment payment = paymentRepository.findByRazorpayOrderId(razorpayOrderId)
+                .orElseThrow(() -> new RuntimeException("Payment not found for orderId: " + razorpayOrderId));
+
+        if (payment.getStatus() == PaymentStatus.FAILED || payment.getStatus() == PaymentStatus.COMPLETED) {
+            log.warn("Payment {} already in terminal status {} - skipping webhook",
+                    payment.getId(), payment.getStatus());
+            return;
+        }
+
+        payment.setRazorpayPaymentId(razorpayPaymentId);
+        payment.setStatus(PaymentStatus.FAILED);
+        payment.setFailureReason(failureReason);
+        paymentRepository.save(payment);
+
+        Map<String, Object> failedEvent = new HashMap<>();
+        failedEvent.put("paymentId", payment.getId());
+        failedEvent.put("razorpayOrderId", payment.getRazorpayOrderId());
+        failedEvent.put("razorpayPaymentId", razorpayPaymentId);
+        failedEvent.put("accountNumber", payment.getAccountNumber());
+        failedEvent.put("amount", payment.getAmount());
+        failedEvent.put("currency", payment.getCurrency());
+        failedEvent.put("reason", failureReason);
+        failedEvent.put("status", PaymentStatus.FAILED.name());
+
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                payment.getId(),
+                "PAYMENT_FAILED",
+                PAYMENT_FAILED_TOPIC,
+                payment.getId(),
+                failedEvent
+        );
+        log.info("Payment {} marked FAILED and queued in outbox for {}", payment.getId(), PAYMENT_FAILED_TOPIC);
     }
 
     @SuppressWarnings("unchecked")

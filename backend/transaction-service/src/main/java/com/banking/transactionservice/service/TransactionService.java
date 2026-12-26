@@ -12,14 +12,16 @@ import com.banking.transactionservice.repository.TransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
@@ -33,7 +35,9 @@ public class TransactionService {
 
     private final RedisTemplate<String,String> redisTemplate;
 
-    private final KafkaTemplate<String,Object> kafkaTemplate;
+    private final OutboxService outboxService;
+
+    private static final String AGGREGATE_TYPE = "TRANSACTION";
 
     private static final String TRANSACTION_INITIATED_TOPIC = "transaction.initiated";
 
@@ -41,9 +45,16 @@ public class TransactionService {
 
     private static final String TRANSACTION_REFUNDED_TOPIC = "transaction.refunded";
 
+    private static final String TRANSACTION_OTP_GENERATED_TOPIC = "transaction.otp.generated";
+
     private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
-    // saga step 1 initiate transfer - deduct from sender via feign(account service client) - save transaction as processing - publish event to kafka for fraud check
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
+    static final long OTP_EXPIRY_MINUTES = 5;
+
+    // saga step 1 initiate transfer - deduct from sender via feign(account service client) - save transaction as processing + outbox event atomically
+    @Transactional
     public TransactionResponse transfer(TransferRequest transferRequest){
         log.info("saga start - transfer: {} -> {} amount:{}",
                 transferRequest.getSenderAccountNumber(),
@@ -68,7 +79,7 @@ public class TransactionService {
         log.info("Transaction saved as PROCESSING with id: {}, ref: {}",
                 savedTransaction.getId(), savedTransaction.getReferenceNumber());
 
-        // publish for fraud check
+        // enqueue for fraud check in the same DB transaction (transactional outbox)
         TransactionInitiatedEvent transactionInitiatedEvent = new TransactionInitiatedEvent(
                 savedTransaction.getId(),
                 savedTransaction.getSenderAccountNumber(),
@@ -76,9 +87,16 @@ public class TransactionService {
                 savedTransaction.getAmount(),
                 savedTransaction.getDescription());
 
-        kafkaTemplate.send(TRANSACTION_INITIATED_TOPIC,savedTransaction.getId(),transactionInitiatedEvent);
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                savedTransaction.getId(),
+                "TRANSACTION_INITIATED",
+                TRANSACTION_INITIATED_TOPIC,
+                savedTransaction.getId(),
+                transactionInitiatedEvent
+        );
 
-        log.info("Saga step 2 transaction initiated event published {}", savedTransaction.getId());
+        log.info("Saga step 2 transaction initiated event queued in outbox {}", savedTransaction.getId());
 
         return mapToResponse(savedTransaction);
     }
@@ -114,6 +132,7 @@ public class TransactionService {
         return response;
     }
 
+    @Transactional
     public TransactionResponse verifyOTP(String transactionId,String otp){
         log.info("OTP verification for the transaction {}", transactionId);
 
@@ -159,7 +178,7 @@ public class TransactionService {
 
         transactionRepository.save(transaction);
 
-        // publish refund event - notification service will alert user
+        // enqueue refund event in the same DB transaction (transactional outbox)
 
         Map<String,Object> refundEvent = new HashMap<>();
         refundEvent.put("transactionId", transaction.getId());
@@ -168,9 +187,16 @@ public class TransactionService {
         refundEvent.put("reason", reason);
         refundEvent.put("status", transaction.getStatus().name());
 
-        kafkaTemplate.send(TRANSACTION_REFUNDED_TOPIC, transaction.getId(), refundEvent);
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                transaction.getId(),
+                "TRANSACTION_REFUNDED",
+                TRANSACTION_REFUNDED_TOPIC,
+                transaction.getId(),
+                refundEvent
+        );
 
-        log.info("SAGA compensation completed - refund event published for transaction {}", transaction.getId());
+        log.info("SAGA compensation completed - refund event queued in outbox for transaction {}", transaction.getId());
     }
 
     private void blockAccountAndCompensate(Transaction transaction, String reason){
@@ -180,7 +206,7 @@ public class TransactionService {
         // refund first while the account is still ACTIVE (creditBalance rejects non-ACTIVE accounts)
         compensateTransaction(transaction, reason);
 
-        // publish fraud.detected event - account-service will block the flagged account
+        // enqueue fraud.detected event in the same DB transaction - account-service will block the flagged account
         Map<String,Object> fraudEvent = new HashMap<>();
         fraudEvent.put("transactionId", transaction.getId());
         fraudEvent.put("accountNumber", transaction.getSenderAccountNumber());
@@ -188,9 +214,16 @@ public class TransactionService {
         fraudEvent.put("reason", reason);
         fraudEvent.put("status", transaction.getStatus().name());
 
-        kafkaTemplate.send(FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent);
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                transaction.getId(),
+                "FRAUD_DETECTED",
+                FRAUD_DETECTED_TOPIC,
+                transaction.getSenderAccountNumber(),
+                fraudEvent
+        );
 
-        log.info("Fraud detected event published to block account {} for transaction {}",
+        log.info("Fraud detected event queued in outbox to block account {} for transaction {}",
                 transaction.getSenderAccountNumber(), transaction.getId());
     }
 
@@ -203,7 +236,7 @@ public class TransactionService {
         transaction.setCompletedAt(LocalDateTime.now());
         transactionRepository.save(transaction);
 
-        // publish transaction.completed event - account-service will credit receiver
+        // enqueue transaction.completed event in the same DB transaction - account-service will credit receiver
         TransactionCompletedEvent transactionCompletedEvent = new TransactionCompletedEvent(
                 transaction.getId(),
                 transaction.getSenderAccountNumber(),
@@ -211,11 +244,19 @@ public class TransactionService {
                 transaction.getAmount(),
                 transaction.getDescription());
 
-        kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, transaction.getId(), transactionCompletedEvent);
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                transaction.getId(),
+                "TRANSACTION_COMPLETED",
+                TRANSACTION_COMPLETED_TOPIC,
+                transaction.getId(),
+                transactionCompletedEvent
+        );
 
-        log.info("SAGA completed - transaction.completed event published for transaction {}", transaction.getId());
+        log.info("SAGA completed - transaction.completed event queued in outbox for transaction {}", transaction.getId());
     }
 
+    @Transactional
     public void processCleanResult(String transactionId){
 
         Transaction transaction = transactionRepository.findById(transactionId).orElseThrow(()-> new RuntimeException("Transaction not found "+ transactionId));
@@ -226,6 +267,48 @@ public class TransactionService {
         }
 
         completeTransaction(transaction);
+    }
+
+    @Transactional
+    public void processVerificationRequired(String transactionId, String accountNumber, String reason, Object amount) {
+        Transaction transaction = transactionRepository.findById(transactionId)
+                .orElseThrow(() -> new RuntimeException("Transaction Not Found: " + transactionId));
+
+        // idempotency guard
+        if (transaction.getStatus() != TransactionStatus.PROCESSING) {
+            log.warn("Transaction {} not processing - skipping", transactionId);
+            return;
+        }
+
+        // generate 6 digit otp
+        String otp = String.format("%06d", SECURE_RANDOM.nextInt(900000) + 100000);
+        String otpKey = "verification:otp:" + transactionId;
+
+        // update status & enqueue OTP notification in the same DB transaction
+        transaction.setStatus(TransactionStatus.PENDING_VERIFICATION);
+        transactionRepository.save(transaction);
+
+        Map<String, Object> otpEvent = new HashMap<>();
+        otpEvent.put("transactionId", transactionId);
+        otpEvent.put("accountNumber", accountNumber);
+        otpEvent.put("reason", reason);
+        otpEvent.put("otp", otp);
+        otpEvent.put("amount", amount);
+
+        outboxService.enqueue(
+                AGGREGATE_TYPE,
+                transactionId,
+                "TRANSACTION_OTP_GENERATED",
+                TRANSACTION_OTP_GENERATED_TOPIC,
+                transactionId,
+                otpEvent
+        );
+
+        // store otp in redis - expires 5 min (best-effort cleanup if Redis write fails causes DB rollback)
+        redisTemplate.opsForValue().set(otpKey, otp, OTP_EXPIRY_MINUTES, TimeUnit.MINUTES);
+
+        log.info("OTP generated and event queued in outbox for transaction {} expires in {} mins",
+                transactionId, OTP_EXPIRY_MINUTES);
     }
 
 

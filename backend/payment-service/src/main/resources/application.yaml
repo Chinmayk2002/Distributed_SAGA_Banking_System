@@ -28,6 +28,12 @@ razorpay:
   mock:
     enabled: ${RAZORPAY_MOCK_ENABLED:false}
 
+outbox:
+  relay:
+    fixed-delay-ms: ${OUTBOX_RELAY_FIXED_DELAY_MS:1000}
+    max-retries: ${OUTBOX_RELAY_MAX_RETRIES:10}
+    send-timeout-seconds: ${OUTBOX_RELAY_SEND_TIMEOUT_SECONDS:5}
+
 server:
   port: 8084
 

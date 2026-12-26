@@ -2,7 +2,7 @@
 
 An event-driven, microservices-based banking backend built with **Java 21**, **Spring Boot 4.2.1**, **Spring Cloud Gateway (WebFlux)**, **Apache Kafka**, **Redis**, **MySQL 8.4**, and **Razorpay** integration.
 
-Designed to demonstrate production-grade distributed systems patterns including the **SAGA pattern with compensating transactions**, **real-time Redis-backed fraud detection**, **OTP verification with TTL expiry**, **idempotent Kafka consumers**, **API Gateway rate limiting**, and **HMAC-SHA256 webhook verification**.
+Designed to demonstrate production-grade distributed systems patterns including the **SAGA pattern with compensating transactions**, the **transactional outbox pattern** (polling publisher with exponential backoff), **real-time Redis-backed fraud detection**, **OTP verification with TTL expiry**, **idempotent Kafka consumers** (`processed_events` deduplication), **API Gateway rate limiting**, and **HMAC-SHA256 webhook verification**.
 
 ![Java](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.2.1-brightgreen)
@@ -38,9 +38,10 @@ A modern **Next.js (App Router, TypeScript, Tailwind CSS v4)** dashboard wired t
 ## Key Engineering Highlights
 
 - **Database-per-Service Architecture**: Isolated MySQL schemas (`account_db`, `transaction_db`, `payment_db`) with no cross-service database joins.
+- **Transactional Outbox Pattern**: `transaction-service` and `payment-service` persist domain updates and `outbox_events` rows inside the same MySQL `@Transactional` boundary (`OutboxService.enqueue` enforces `Propagation.MANDATORY`). A `@Scheduled` relay (`OutboxEventPublisher`) publishes due `PENDING` rows via a dedicated idempotent `StringSerializer` Kafka producer (`acks=all`, `enable.idempotence=true`, fast-fail timeouts), tracks `retry_count`/`last_error` with exponential backoff, and marks events `SENT` (or `FAILED` after max retries).
 - **SAGA Pattern & Compensation**: Money transfers deduct the sender synchronously via OpenFeign, validate asynchronously via Kafka + Fraud Detection, and execute compensating refunds (plus automated account blocking on wrong OTP) if verification fails or expires.
 - **Real-Time Fraud Detection Engine**: Three configurable Redis-backed checks — transaction velocity (60s sliding counter), amount anomaly (vs. running average, excluding fraudulent spikes), and balance threshold (default `90%`).
-- **Idempotent Event Consumers**: Status guards on transaction and payment events prevent double-crediting, duplicate OTPs, or duplicate webhook processing under at-least-once Kafka/webhook delivery.
+- **Idempotent Event Consumers**: `account-service` persists a `processed_events` record (`{topic}:{transactionId}` primary key with `saveAndFlush` + duplicate-key race guard) in the same `@Transactional` boundary as balance crediting and account blocking, preventing double-crediting under at-least-once outbox delivery. Status guards on transaction and payment events likewise skip duplicate webhooks/events.
 - **Edge Protection & Rate Limiting**: Reactive Spring Cloud Gateway (WebFlux) enforces per-IP Redis token-bucket rate limiting (`replenishRate: 10`, `burstCapacity: 20`) and centralized CORS with header deduplication.
 - **Payment Gateway Integration & Security**: Supports both live/test Razorpay SDK orders (`com.razorpay:razorpay-java`) and a toggleable mock mode (`RAZORPAY_MOCK_ENABLED=true`), with constant-time HMAC-SHA256 `X-Razorpay-Signature` webhook verification.
 
@@ -100,10 +101,10 @@ flowchart TB
 | Service | Port | Data Store | Responsibility |
 | --- | --- | --- | --- |
 | **`api-gateway`** | `8080` | Redis (rate limiter) | Single entry point, routing, global CORS + deduplication, IP-based `RequestRateLimiter` |
-| **`account-service`** | `8081` | MySQL (`account_db`) | Account lifecycle (`ACTIVE`/`BLOCKED`/`CLOSED`), balance deduct/credit/query, blocks flagged accounts via Kafka |
-| **`transaction-service`** | `8082` | MySQL (`transaction_db`), Redis | Transfer SAGA orchestration, OTP generation/verification, compensating refunds, transaction history |
+| **`account-service`** | `8081` | MySQL (`account_db`) | Account lifecycle (`ACTIVE`/`BLOCKED`/`CLOSED`), balance deduct/credit/query, idempotent Kafka consumer (`processed_events`) |
+| **`transaction-service`** | `8082` | MySQL (`transaction_db`), Redis | Transfer SAGA orchestration, transactional outbox + `@Scheduled` relay, OTP verification, compensating refunds, history |
 | **`fraud-detection-service`** | `8083` | Redis | Evaluates initiated transfers against velocity, amount anomaly, and balance rules |
-| **`payment-service`** | `8084` | MySQL (`payment_db`) | Razorpay order creation (real SDK or mock mode), HMAC-verified webhooks, payment status tracking |
+| **`payment-service`** | `8084` | MySQL (`payment_db`) | Razorpay order creation (real SDK or mock mode), HMAC-verified webhooks, transactional outbox + `@Scheduled` relay |
 | **`notification-service`** | `8085` | Stateless | Consumes all domain events from Kafka and emits structured alerts (ready for SMTP/SMS provider) |
 
 ---
@@ -219,6 +220,53 @@ flowchart LR
 | `fraud.detected` | `transaction-service` | `account-service`, `notification-service` | `transactionId`, `accountNumber`, `amount`, `reason`, `status` | Block account & send security alert |
 | `payment.completed` | `payment-service` | `notification-service` | `paymentId`, `razorpayOrderId`, `razorpayPaymentId`, `accountNumber`, `amount`, `currency`, `status` | Notify user of captured payment |
 | `payment.failed` | `payment-service` | `notification-service` | `paymentId`, `razorpayOrderId`, `razorpayPaymentId`, `accountNumber`, `amount`, `currency`, `reason`, `status` | Notify user of failed payment |
+
+---
+
+## Transactional Outbox & Consumer Idempotency
+
+To eliminate dual-write event loss between MySQL and Kafka **without** adding Debezium/Kafka Connect infrastructure, `transaction-service` and `payment-service` implement the **polling publisher** outbox pattern:
+
+```mermaid
+flowchart LR
+    subgraph Service["transaction-service / payment-service"]
+        SVC["@Transactional Service<br/>(save entity + OutboxService.enqueue)"]
+        RELAY["@Scheduled OutboxEventPublisher<br/>(acks=all, idempotent StringSerializer)"]
+    end
+
+    subgraph DB["MySQL (transaction_db / payment_db)"]
+        BIZ[("transactions / payments")]
+        OUT[("outbox_events<br/>PENDING → SENT / FAILED")]
+    end
+
+    KAFKA{{"Apache Kafka"}}
+
+    subgraph AS["account-service (account_db)"]
+        CONS["@Transactional Consumer<br/>(processed_events + balance/block)"]
+    end
+
+    SVC -->|"Single DB Tx"| BIZ
+    SVC -->|"Single DB Tx"| OUT
+    RELAY -->|"Poll due PENDING"| OUT
+    RELAY -->|"Publish + wait ACK"| KAFKA
+    KAFKA --> CONS
+```
+
+- **Atomic enqueue (`Propagation.MANDATORY`)**: `OutboxService.enqueue(...)` refuses to execute outside an active DB transaction, preventing accidental dual-writes.
+- **No double-JSON encoding**: Outbox payloads are serialized once to JSON in `outbox_events.payload` and published byte-for-byte via a dedicated `KafkaTemplate<String, String>` (`StringSerializer`), configured with `acks=all`, `enable.idempotence=true`, `max.block.ms=3000`, `request.timeout.ms=3000`, and `delivery.timeout.ms=5000`.
+- **Retry & backoff**: On broker failure, `retry_count` increments, `last_error` is persisted, and `next_attempt_at` backs off exponentially (`1s, 2s, 4s, 8s, 16s, 30s...`). After `max-retries`, rows move to `FAILED`.
+- **At-least-once consumer safety**: `account-service` records `{topic}:{transactionId}` in `account_db.processed_events` (`saveAndFlush` + `DataIntegrityViolationException` guard) atomically alongside `creditBalance(...)` and `blockAccount(...)`.
+- **Scope note**: `fraud-detection-service` is stateless (Redis-only, no MySQL database), so it does not use an outbox table.
+
+### Outbox Relay Configuration
+
+Configured in `transaction-service` and `payment-service` `application.yaml`:
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `OUTBOX_RELAY_FIXED_DELAY_MS` | `1000` | Delay between polling runs |
+| `OUTBOX_RELAY_MAX_RETRIES` | `10` | Max publish attempts before marking `FAILED` |
+| `OUTBOX_RELAY_SEND_TIMEOUT_SECONDS` | `5` | Per-message broker ACK wait timeout |
 
 ---
 
@@ -457,8 +505,11 @@ All flows were verified end-to-end both via API and **directly from the browser 
 | Clean transfer SAGA | Deducted synchronously → `fraud.check.clean` → `COMPLETED`, receiver credited, debit/credit alerts logged |
 | Suspicious transfer + valid OTP | Triggered `exceeds 5.0x your average` → OTP stored in Redis → verified → `COMPLETED`, receiver credited, OTP deleted |
 | Suspicious transfer + wrong OTP | Triggered `exceeds 90% of account balance` → `FLAGGED`, sender refunded synchronously, account `BLOCKED` via Kafka |
-| Payment mock order + webhook HMAC | Invalid signature rejected (`401`); valid `payment.captured` → `COMPLETED` (duplicate idempotently skipped); valid `payment.failed` → `FAILED` |
+| Payment mock order + webhook HMAC | Invalid signature rejected (`401`); valid `payment.captured` → `COMPLETED` (duplicate idempotently skipped, single outbox row); valid `payment.failed` → `FAILED` |
 | Notification fan-out | All 7 alert subjects consumed and logged cleanly from Kafka |
+| **Double-write failure (`banking-kafka` stopped & restarted)** | Transfer committed `PROCESSING` and payment committed `COMPLETED` (duplicate webhook kept 1 outbox row). Both `outbox_events` rows stayed `PENDING` (`retry_count=1`, `last_error` recorded) and Bob stayed uncredited. After restarting Kafka, both automatically retried (`retry_count=2`) to `SENT`, `TRANSACTION_COMPLETED` published, balances converged, and `notification-service` logged both recovered events |
+| **Duplicate `transaction.completed` replay** | Replaying the exact event via `kafka-console-producer` did not double-credit Bob (`processed_events` count = `1`) |
+| **Outbox & idempotency unit tests** | Passed across `transaction-service`, `payment-service`, and `account-service` (broker ACK → `SENT`, failure retry/backoff, `maxRetries` → `FAILED`, duplicate webhook/consumer skips) |
 
 ---
 
@@ -468,10 +519,10 @@ All flows were verified end-to-end both via API and **directly from the browser 
 Banking_System/
 ├── backend/
 │   ├── api-gateway/               # Spring Cloud Gateway WebFlux + Redis Rate Limiter (8080) + Dockerfile
-│   ├── account-service/           # Account management + Kafka balance/block consumer (8081) + Dockerfile
-│   ├── transaction-service/       # SAGA orchestrator + Redis OTP verification (8082) + Dockerfile
+│   ├── account-service/           # Account management + idempotent Kafka consumer (processed_events) (8081) + Dockerfile
+│   ├── transaction-service/       # SAGA orchestrator + transactional outbox + Redis OTP (8082) + Dockerfile
 │   ├── fraud-detection-service/   # Real-time Redis fraud checks (8083) + Dockerfile
-│   ├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks (8084) + Dockerfile
+│   ├── payment-service/           # Razorpay orders (live/mock) + HMAC webhooks + transactional outbox (8084) + Dockerfile
 │   └── notification-service/      # Event-driven notification consumer (8085) + Dockerfile
 ├── frontend/                      # Next.js 16 + TypeScript + Tailwind v4 UI (3000)
 ├── docs/screenshots/              # Portfolio UI screenshots
@@ -484,7 +535,7 @@ Banking_System/
 ## Planned Enhancements
 
 - **Authentication & Authorization**: JWT / OAuth2 Resource Server at the API Gateway with role-based access control.
-- **Transactional Outbox Pattern & Kafka DLQ**: Guarantee DB + Kafka atomicity and dead-letter queues for poison messages.
+- **Kafka Dead-Letter Queues (DLQ)**: Route poison/permanently failed messages to DLQ topics with replay tooling.
 - **Service Discovery & Orchestration**: Eureka or Kubernetes (EKS) manifests with horizontal pod autoscaling.
 - **Keyless CI/CD Auth**: Upgrade GitHub Actions from IAM access keys to **GitHub OIDC → AWS IAM Role** and path-filtered per-service rebuilds.
 - **Observability**: Distributed tracing (OpenTelemetry + Zipkin/Grafana Tempo) and Prometheus metrics dashboards.
